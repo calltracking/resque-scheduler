@@ -148,6 +148,64 @@ context 'CTM patches' do
            'the job that arrived mid-batch was dropped without being queued')
   end
 
+  test 'dynamic changes refresh only the affected entries in the cache and rufus' do
+    Resque::Scheduler.dynamic = true
+    Resque::Scheduler.stubs(:am_master).returns(true)
+    Resque.schedule = {
+      'untouched' => { 'every' => '1h', 'persist' => true },
+      'removed' => { 'every' => '2h', 'persist' => true }
+    }
+    Resque::Scheduler.load_schedule!
+    original_config = Resque.fetch_schedule('untouched')
+    original_job = Resque::Scheduler.scheduled_jobs.fetch('untouched')
+
+    Resque.set_schedule('added', { 'every' => '3h', 'persist' => true }, false)
+    Resque.remove_schedule('removed', false)
+    Resque.redis.expects(:hgetall).never
+    Resque.schedule.expects(:keys).never
+    Resque::Scheduler.update_schedule
+
+    assert_same(original_config, Resque.fetch_schedule('untouched'))
+    assert_same(original_job, Resque::Scheduler.scheduled_jobs.fetch('untouched'))
+    assert_equal('3h', Resque.fetch_schedule('added')['every'])
+    assert(Resque::Scheduler.scheduled_jobs.key?('added'))
+    assert_false(Resque.schedule.key?('removed'))
+    assert_false(Resque::Scheduler.scheduled_jobs.key?('removed'))
+    assert_equal(0, Resque.redis.scard(:schedules_changed))
+  ensure
+    Resque.redis.unstub(:hgetall)
+  end
+
+  test 'dynamic changes prefer a persisted schedule and restore its local fallback' do
+    Resque::Scheduler.dynamic = true
+    Resque.schedule = { 'job' => { 'every' => '1h' } }
+    Resque::Scheduler.load_schedule!
+    Resque.set_schedule('job', { 'every' => '2h', 'persist' => true }, false)
+    Resque::Scheduler.update_schedule
+
+    assert_equal('2h', Resque.fetch_schedule('job')['every'])
+    persisted_job = Resque::Scheduler.scheduled_jobs.fetch('job')
+
+    # A different process deletes its override without changing our local schedule.
+    Resque.redis.hdel(:persistent_schedules, 'job')
+    Resque.redis.sadd(:schedules_changed, ['job'])
+    Resque::Scheduler.update_schedule
+
+    assert_equal('1h', Resque.fetch_schedule('job')['every'])
+    assert_not_same(persisted_job, Resque::Scheduler.scheduled_jobs.fetch('job'))
+    assert_equal(1, Resque::Scheduler.rufus_scheduler.jobs.size)
+  end
+
+  test 'refreshing one entry before the first load leaves the full schedule available' do
+    Resque.schedule = {}
+    Resque.instance_variable_set(:@schedule, nil)
+    Resque.set_schedule('first', { 'every' => '1h', 'persist' => true }, false)
+    Resque.set_schedule('second', { 'every' => '2h', 'persist' => true }, false)
+
+    assert_equal('1h', Resque.reload_schedule_entry!('first')['every'])
+    assert_equal('2h', Resque.fetch_schedule('second')['every'])
+  end
+
   test 'a schedule rufus cannot parse does not take down the load' do
     Resque.schedule = bad_and_good_schedule
 
