@@ -66,6 +66,22 @@ module Resque
         @schedule = all_schedules
       end
 
+      # Keep the same precedence as all_schedules without filling a cold cache
+      # with a partial schedule.
+      #: (String name) -> Hash[String, untyped]?
+      def reload_schedule_entry!(name)
+        persisted = redis.hget(:persistent_schedules, name)
+        config = persisted ? decode(persisted) : non_persistent_schedules[name]
+        return config if !@schedule
+
+        if config
+          @schedule[name] = config
+        else
+          @schedule.delete(name)
+        end
+        config
+      end
+
       # gets the schedules as it exists in redis
       def all_schedules
         non_persistent_schedules.merge(persistent_schedules)
