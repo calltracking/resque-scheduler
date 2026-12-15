@@ -1,5 +1,8 @@
 # vim:fileencoding=utf-8
 
+require_relative 'schedule_changes'
+require_relative 'recurring_handoff'
+
 module Resque
   module Scheduler
     # The entry points this fork adds so the schedule and the delayed queue can
@@ -63,45 +66,82 @@ module Resque
       # current when dynamic, and leaves the delayed queue to
       # #run_delayed_only. Holds the master lock, so exactly one of these
       # enqueues recurring jobs.
+      #: () -> void
       def run_scheduled_only
         procline 'Starting Scheduler'
-
-        # trap signals
         register_signal_handlers
-
         $stdout.sync = true
         $stderr.sync = true
+        @th = Thread.current
+        @am_master = false
+        @handoff = RecurringHandoff.new(master_lock)
+        @changes = ScheduleChanges.new(master_lock) if dynamic
+        load_schedule!
 
-        was_master = nil
-
-        begin
-          @th = Thread.current
-
-          loop do
-            begin
-              # Check on changes to master/child
-              @am_master = master?
-              if am_master != was_master
-                procline am_master ? 'Master scheduler' : 'Child scheduler'
-
-                # Load schedule because changed
-                reload_schedule!
-              end
-
-              update_schedule if am_master && dynamic
-              was_master = am_master
-            rescue *INTERMITTENT_ERRORS => e
-              log! e.message
-              release_master_lock
-            end
-            poll_sleep
+        loop do
+          begin
+            poll_schedule
+          rescue *INTERMITTENT_ERRORS => e
+            log! e.message
+            @am_master = false
+            @handoff.activate(false)
+            release_master_lock
           end
-
-        rescue Interrupt
-          log 'Exiting'
+          poll_sleep
         end
+      rescue Interrupt
+        log 'Exiting'
       ensure
+        @am_master = false
+        @handoff = nil
         release_master_lock
+      end
+
+      #: () -> void
+      def poll_schedule
+        leader = master?
+        was_master = @am_master
+        @am_master = false if !leader
+        if dynamic
+          @handoff.legacy_handoff if leader && @changes.legacy?
+          synced = @changes.sync(leader) do |names|
+            names ? refresh_entries(names) : reconcile_schedule
+          end
+          leader &&= synced
+        end
+        @am_master = leader && master_lock.locked?
+        @handoff.activate(@am_master)
+        if was_master != @am_master
+          procline @am_master ? 'Master scheduler' : 'Child scheduler'
+        end
+        ttl = [3, (poll_sleep_amount * 3).ceil].max
+        Resque.redis.setex("#{master_lock.key}:ready:#{master_lock.value}", ttl,
+                           ENV.fetch('INVOCATION_ID', 'ready'))
+      end
+
+      #: (Array[String] names) -> void
+      def refresh_entries(names)
+        names.each do |name|
+          previous = Resque.fetch_schedule(name)
+          config = Resque.reload_schedule_entry!(name)
+          replace_timer(name, config) if previous != config
+        end
+      end
+
+      #: () -> void
+      def reconcile_schedule
+        log! 'Reconciling scheduler entries'
+        previous = Resque.schedule
+        current = Resque.reload_schedule!
+        (previous.keys | current.keys).each do |name|
+          replace_timer(name, current[name]) if previous[name] != current[name]
+        end
+      end
+
+      #: (String name, Hash[String, untyped]? config) -> void
+      def replace_timer(name, config)
+        unschedule_job(name)
+        load_schedule_job(name, config) if config
       end
 
       # Runs one batch unless this process has no business doing so: the delayed
@@ -117,8 +157,19 @@ module Resque
       # Schedules one entry with rufus and records it. A schedule rufus cannot
       # parse would otherwise take down the whole scheduler on boot, taking
       # every other entry with it. Returns whether the entry was scheduled.
+      #: (String name, String interval_type, Array[untyped] args)
+      #| { (Rufus::Scheduler::Job, EtOrbi::EoTime) -> void } -> bool
       def schedule_job_safely(name, interval_type, args, &block)
-        @scheduled_jobs[name] = rufus_scheduler.send(interval_type, *args, &block)
+        handoff = @handoff
+        job = rufus_scheduler.send(interval_type, *args) do |timer, time|
+          if handoff
+            handoff.fire(name, timer, time) { block.call(timer, time) }
+          else
+            block.call(timer, time)
+          end
+        end
+        handoff.align(name, job) if handoff && job.is_a?(Rufus::Scheduler::EveryJob)
+        @scheduled_jobs[name] = job
         true
       rescue => e
         log_error "[Bad Schedule] ignoring #{name} with: " \

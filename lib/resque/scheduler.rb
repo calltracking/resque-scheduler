@@ -96,6 +96,7 @@ module Resque
 
       # Pulls the schedule from Resque.schedule and loads it into the
       # rufus scheduler instance
+      #: () -> void
       def load_schedule!
         procline 'Loading Schedule'
 
@@ -109,7 +110,7 @@ module Resque
         Resque.schedule.each do |name, config|
           load_schedule_job(name, config)
         end
-        Resque.redis.del(:schedules_changed) if am_master && dynamic
+        Resque.redis.del(:schedules_changed) if !@handoff && am_master && dynamic
         procline 'Schedules Loaded'
       end
 
@@ -133,6 +134,7 @@ module Resque
 
       # Loads a job schedule into the Rufus::Scheduler and stores it
       # in @scheduled_jobs
+      #: (String name, Hash[String, untyped] config) -> void
       def load_schedule_job(name, config)
         # If `rails_env` or `env` is set in the config, load jobs only if they
         # are meant to be loaded in `Resque::Scheduler.env`.  If `rails_env` or
@@ -147,7 +149,7 @@ module Resque
           interval_types = %w(cron every)
           interval_types.each do |interval_type|
             next unless !config[interval_type].nil? && !config[interval_type].empty?
-            args = optionizate_interval_value(config[interval_type])
+            args = optionizate_interval_value(config[interval_type].dup)
             args = [args, nil, job: true] if args.is_a?(::String)
 
             interval_defined = schedule_job_safely(name, interval_type, args) do
@@ -369,7 +371,9 @@ module Resque
         rufus_scheduler
       end
 
+      #: () -> void
       def reload_schedule!
+        return reconcile_schedule if @handoff && @scheduled_jobs
         procline 'Reloading Schedule'
         clear_schedule!
         load_schedule!
@@ -492,8 +496,9 @@ module Resque
 
       private
 
+      #: (String name, Hash[String, untyped] config) -> void
       def enqueue_recurring(name, config)
-        if am_master && master?
+        if am_master && (@handoff ? master_lock.locked? : master?)
           track_recurring_enqueue(config)
           log! "queueing #{config['class']} (#{name})"
           enqueue(config)
