@@ -74,8 +74,8 @@ module Resque
         $stderr.sync = true
         @th = Thread.current
         @am_master = false
-        @handoff = RecurringHandoff.new(master_lock)
         @changes = ScheduleChanges.new(master_lock) if dynamic
+        @handoff = RecurringHandoff.new(master_lock)
         load_schedule!
 
         loop do
@@ -168,7 +168,9 @@ module Resque
             block.call(timer, time)
           end
         end
-        handoff.align(name, job) if handoff && job.is_a?(Rufus::Scheduler::EveryJob)
+        if handoff && job.is_a?(Rufus::Scheduler::EveryJob)
+          handoff.align(name, job, legacy: dynamic && @changes.legacy?)
+        end
         @scheduled_jobs[name] = job
         true
       rescue => e

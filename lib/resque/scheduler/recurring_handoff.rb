@@ -24,14 +24,21 @@ module Resque
       end
 
       # Plain every timers otherwise start at a different phase on each host.
-      #: (String name, Rufus::Scheduler::EveryJob job) -> void
-      def align(name, job)
+      #: (String name, Rufus::Scheduler::EveryJob job, legacy: bool) -> void
+      def align(name, job, legacy:)
         return if job.first_at
 
         key = "#{@lock.key}:intervals"
-        Resque.redis.hsetnx(key, name, job.next_time.to_f.to_s)
-        anchor = Resque.redis.hget(key, name).to_f
         period = job.frequency
+        anchor = job.next_time.to_f
+        if legacy
+          # Old leaders truncate to seconds. Use the middle of that second
+          # to bound the error and avoid clustering at the cron boundary.
+          last = Resque.get_last_enqueued_at(name)
+          anchor = Time.parse(last).to_f + 0.5 if last && !last.empty?
+        end
+        Resque.redis.hsetnx(key, name, anchor.to_s)
+        anchor = Resque.redis.hget(key, name).to_f
         steps = ((Time.now.to_f - anchor) / period).floor + 1
         job.next_time += anchor + steps * period - job.next_time.to_f
       end

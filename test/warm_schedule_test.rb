@@ -167,6 +167,13 @@ context 'CTM scheduled-only handoff' do
     assert_equal 0, Resque.size(:ivar)
   end
 
+  test 'the first upgraded interval keeps the legacy cadence to the recorded second' do
+    last = Time.now.to_i - 90
+    Resque.last_enqueued_at('migrated', Time.at(last).to_s)
+    @handoff.align('migrated', timer('every'), legacy: true)
+    assert_in_delta last + 3600.5, timer('every').next_time.to_f, 0.001
+  end
+
   test 'the old leader last enqueue protects a tick on the first upgrade' do
     Resque.redis.del("#{@lock.key}:publisher")
     @scheduler.poll_schedule
