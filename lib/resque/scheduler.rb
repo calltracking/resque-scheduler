@@ -96,7 +96,6 @@ module Resque
 
       # Pulls the schedule from Resque.schedule and loads it into the
       # rufus scheduler instance
-      #: () -> void
       def load_schedule!
         procline 'Loading Schedule'
 
@@ -110,7 +109,7 @@ module Resque
         Resque.schedule.each do |name, config|
           load_schedule_job(name, config)
         end
-        Resque.redis.del(:schedules_changed) if !@handoff && am_master && dynamic
+        Resque.redis.del(:schedules_changed) if am_master && dynamic
         procline 'Schedules Loaded'
       end
 
@@ -371,9 +370,7 @@ module Resque
         rufus_scheduler
       end
 
-      #: () -> void
       def reload_schedule!
-        return reconcile_schedule if @handoff && @scheduled_jobs
         procline 'Reloading Schedule'
         clear_schedule!
         load_schedule!
@@ -496,9 +493,8 @@ module Resque
 
       private
 
-      #: (String name, Hash[String, untyped] config) -> void
       def enqueue_recurring(name, config)
-        if am_master && (@handoff ? master_lock.locked? : master?)
+        if am_master && master?
           track_recurring_enqueue(config)
           log! "queueing #{config['class']} (#{name})"
           enqueue(config)

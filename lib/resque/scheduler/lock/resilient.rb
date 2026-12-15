@@ -13,16 +13,6 @@ module Resque
           evalsha(:locked, [key], [value]).to_i == 1
         end
 
-        #: () -> bool
-        def release
-          Resque.redis.eval(<<~LUA, keys: [key], argv: [value]) == 1
-            if redis.call('GET', KEYS[1]) == ARGV[1] then
-              return redis.call('DEL', KEYS[1])
-            end
-            return 0
-          LUA
-        end
-
         def timeout=(seconds)
           if locked?
             @timeout = seconds

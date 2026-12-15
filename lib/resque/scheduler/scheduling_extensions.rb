@@ -55,20 +55,6 @@ module Resque
         reload_schedule!
       end
 
-      # A process-local YAML file must not ask the current leader to restart
-      # its own timers or force a persistent schedule read before cold boot.
-      #: (Hash[String, Hash[String, untyped]] entries) -> void
-      def load_local_schedule(entries)
-        @non_persistent_schedules = decode(encode(prepare_schedules(entries)))
-        @schedule = nil
-      end
-
-      #: (String name) -> Hash[String, untyped]?
-      def schedule_entry(name)
-        persisted = redis.hget(:persistent_schedules, name)
-        persisted ? decode(persisted) : non_persistent_schedules[name]
-      end
-
       # Returns the schedule hash
       def schedule
         @schedule ||= all_schedules
@@ -84,7 +70,8 @@ module Resque
       # with a partial schedule.
       #: (String name) -> Hash[String, untyped]?
       def reload_schedule_entry!(name)
-        config = schedule_entry(name)
+        persisted = redis.hget(:persistent_schedules, name)
+        config = persisted ? decode(persisted) : non_persistent_schedules[name]
         return config if !@schedule
 
         if config

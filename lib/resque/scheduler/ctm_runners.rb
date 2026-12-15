@@ -1,7 +1,6 @@
 # vim:fileencoding=utf-8
 
-require_relative 'schedule_changes'
-require_relative 'recurring_handoff'
+require 'time'
 
 module Resque
   module Scheduler
@@ -10,6 +9,11 @@ module Resque
     # that file stays as close to upstream as possible and rebasing onto a new
     # release stays cheap.
     module CtmRunners
+      # Where Resque.last_enqueued_at keeps the last enqueue of each entry.
+      LAST_ENQUEUED_AT = 'delayed:last_enqueued_at'.freeze
+      # Seconds a readiness record lives without a new pass of the loop.
+      READY_TTL = 3
+
       # Set by run_delayed_only. See #run_delayed_only for why the delayed
       # loop can drop the master lock.
       attr_writer :delayed_lockless
@@ -62,75 +66,97 @@ module Resque
         end
       end
 
-      # Runs only the schedule (never returns): loads the schedule, keeps it
-      # current when dynamic, and leaves the delayed queue to
+      # Runs only the schedule (never returns) and leaves the delayed queue to
       # #run_delayed_only. Holds the master lock, so exactly one of these
       # enqueues recurring jobs.
+      #
+      # Every process loads the schedule before it competes for the lock, and a
+      # follower keeps its timers running without enqueueing. A promotion then
+      # only compares the persisted entries with the loaded ones. Building every
+      # timer again takes long enough at a large schedule for cron entries to
+      # miss their occurrence and for every interval timer to start over.
       #: () -> void
       def run_scheduled_only
         procline 'Starting Scheduler'
+
+        # trap signals
         register_signal_handlers
+
         $stdout.sync = true
         $stderr.sync = true
-        @th = Thread.current
-        @am_master = false
-        @changes = ScheduleChanges.new(master_lock) if dynamic
-        @handoff = RecurringHandoff.new(master_lock)
-        load_schedule!
 
-        loop do
-          begin
-            poll_schedule
-          rescue *INTERMITTENT_ERRORS => e
-            log! e.message
-            @am_master = false
-            @handoff.activate(false)
-            release_master_lock
+        begin
+          @th = Thread.current
+          @am_master = false
+          load_schedule!
+          procline 'Child scheduler'
+
+          loop do
+            begin
+              poll_schedule
+            rescue *INTERMITTENT_ERRORS => e
+              log! e.message
+              @am_master = false
+              release_master_lock
+            end
+            poll_sleep
           end
-          poll_sleep
+
+        rescue Interrupt
+          log 'Exiting'
         end
-      rescue Interrupt
-        log 'Exiting'
       ensure
         @am_master = false
-        @handoff = nil
         release_master_lock
       end
 
+      # One pass of the #run_scheduled_only loop.
       #: () -> void
       def poll_schedule
         leader = master?
-        was_master = @am_master
-        @am_master = false if !leader
-        if dynamic
-          @handoff.legacy_handoff if leader && @changes.legacy?
-          synced = @changes.sync(leader) do |names|
-            names ? refresh_entries(names) : reconcile_schedule
-          end
-          leader &&= synced
+        if leader && !@am_master
+          promote
+          procline 'Master scheduler'
+        elsif !leader && @am_master
+          @am_master = false
+          procline 'Child scheduler'
         end
-        @am_master = leader && master_lock.locked?
-        @handoff.activate(@am_master)
-        if was_master != @am_master
-          procline @am_master ? 'Master scheduler' : 'Child scheduler'
-        end
-        ttl = [3, (poll_sleep_amount * 3).ceil].max
-        Resque.redis.setex("#{master_lock.key}:ready:#{master_lock.value}", ttl,
-                           ENV.fetch('INVOCATION_ID', 'ready'))
+
+        apply_schedule_changes if leader && dynamic
+        publish_readiness
       end
 
-      #: (Array[String] names) -> void
-      def refresh_entries(names)
-        names.each do |name|
+      # Turns a follower into the leader. Its timers stay paused until they
+      # match the persisted entries, so a schedule that was removed while it
+      # followed cannot fire, and a timer that comes due in the meantime fires
+      # after the pause instead of being skipped as a follower's tick.
+      #: () -> void
+      def promote
+        rufus_scheduler.pause
+        reconcile_schedule if dynamic
+        resume_interval_timers
+        @am_master = true
+      ensure
+        rufus_scheduler.resume
+      end
+
+      # Applies the entries that Resque.set_schedule and Resque.remove_schedule
+      # announced. A notification that carries no change leaves the timer in
+      # place: #update_schedule would start an interval timer over, and at a
+      # promotion that undoes #resume_interval_timers.
+      #: () -> void
+      def apply_schedule_changes
+        while (name = Resque.redis.spop(:schedules_changed))
           previous = Resque.fetch_schedule(name)
           config = Resque.reload_schedule_entry!(name)
           replace_timer(name, config) if previous != config
         end
       end
 
+      # Brings the timers in line with the persisted entries. A timer whose
+      # entry did not change stays in place and keeps its next time.
       #: () -> void
       def reconcile_schedule
-        log! 'Reconciling scheduler entries'
         previous = Resque.schedule
         current = Resque.reload_schedule!
         (previous.keys | current.keys).each do |name|
@@ -142,6 +168,42 @@ module Resque
       def replace_timer(name, config)
         unschedule_job(name)
         load_schedule_job(name, config) if config
+      end
+
+      # Interval timers run at a different phase in each process. A new leader
+      # continues each one from the last enqueue of the previous leader, so the
+      # spacing holds across the change. A timer that came due during the
+      # change fires on the next rufus tick.
+      #
+      # The record has whole-second precision. One that is more than two
+      # intervals old is from an earlier life of the entry and is ignored.
+      #: () -> void
+      def resume_interval_timers
+        timers = scheduled_jobs.select { |_, job| job.is_a?(Rufus::Scheduler::EveryJob) }
+        return if timers.empty?
+
+        now = Time.now.to_f
+        recorded = Resque.redis.hmget(LAST_ENQUEUED_AT, *timers.keys)
+        timers.each_value.zip(recorded) do |job, last|
+          next if last.nil? || last.empty?
+
+          due = Time.parse(last).to_f + job.frequency
+          next if due < now - job.frequency
+
+          job.next_time += due - job.next_time.to_f
+        end
+      end
+
+      # Tells a deploy that this process has loaded its schedule and is in the
+      # loop, so it can take over. The value names the systemd invocation, which
+      # tells a restarted service from the one it replaced.
+      #: () -> void
+      def publish_readiness
+        ttl = [READY_TTL, (poll_sleep_amount * 3).ceil].max
+        Resque.redis.setex(
+          "#{master_lock.key}:ready:#{master_lock.value}", ttl,
+          ENV.fetch('INVOCATION_ID', 'ready')
+        )
       end
 
       # Runs one batch unless this process has no business doing so: the delayed
@@ -157,21 +219,8 @@ module Resque
       # Schedules one entry with rufus and records it. A schedule rufus cannot
       # parse would otherwise take down the whole scheduler on boot, taking
       # every other entry with it. Returns whether the entry was scheduled.
-      #: (String name, String interval_type, Array[untyped] args)
-      #| { (Rufus::Scheduler::Job, EtOrbi::EoTime) -> void } -> bool
       def schedule_job_safely(name, interval_type, args, &block)
-        handoff = @handoff
-        job = rufus_scheduler.send(interval_type, *args) do |timer, time|
-          if handoff
-            handoff.fire(name, timer, time) { block.call(timer, time) }
-          else
-            block.call(timer, time)
-          end
-        end
-        if handoff && job.is_a?(Rufus::Scheduler::EveryJob)
-          handoff.align(name, job, legacy: dynamic && @changes.legacy?)
-        end
-        @scheduled_jobs[name] = job
+        @scheduled_jobs[name] = rufus_scheduler.send(interval_type, *args, &block)
         true
       rescue => e
         log_error "[Bad Schedule] ignoring #{name} with: " \
