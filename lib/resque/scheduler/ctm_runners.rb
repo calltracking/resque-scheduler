@@ -172,11 +172,7 @@ module Resque
 
       # Interval timers run at a different phase in each process. A new leader
       # continues each one from the last enqueue of the previous leader, so the
-      # spacing holds across the change. A timer that came due during the
-      # change fires on the next rufus tick.
-      #
-      # The record has whole-second precision. One that is more than two
-      # intervals old is from an earlier life of the entry and is ignored.
+      # spacing holds across the change.
       #: () -> void
       def resume_interval_timers
         timers = scheduled_jobs.select { |_, job| job.is_a?(Rufus::Scheduler::EveryJob) }
@@ -185,13 +181,25 @@ module Resque
         now = Time.now.to_f
         recorded = Resque.redis.hmget(LAST_ENQUEUED_AT, *timers.keys)
         timers.each_value.zip(recorded) do |job, last|
-          next if last.nil? || last.empty?
-
-          due = Time.parse(last).to_f + job.frequency
-          next if due < now - job.frequency
-
-          job.next_time += due - job.next_time.to_f
+          due = next_interval_time(last, job.frequency, now)
+          job.next_time += due - job.next_time.to_f if due
         end
+      end
+
+      # Returns when an interval timer is due after the recorded last enqueue,
+      # or nil when the record cannot place it. An overdue timer is due now, so
+      # the next interval starts from the enqueue that follows. A record that
+      # is unreadable, or more than one interval away from that, is from an
+      # earlier life of the entry and is ignored. The record has whole-second
+      # precision.
+      #: (String? last, Numeric frequency, Float now) -> Float?
+      def next_interval_time(last, frequency, now)
+        return nil if last.nil? || last.empty?
+
+        due = Time.parse(last).to_f + frequency
+        (now - frequency..now + frequency).cover?(due) ? [due, now].max : nil
+      rescue ArgumentError
+        nil
       end
 
       # Tells a deploy that this process has loaded its schedule and is in the

@@ -123,9 +123,23 @@ context 'CTM scheduled-only handoff' do
   end
 
   test 'an interval timer that came due during the change is due at once' do
-    last = record_last_enqueue('every', 3700)
+    record_last_enqueue('every', 3700)
     promote
-    assert_in_delta last + 3600, timer('every').next_time.to_f, 0.001
+    assert_in_delta Time.now.to_f, timer('every').next_time.to_f, 2
+  end
+
+  test 'an unreadable last enqueue does not stop the promotion' do
+    Resque.last_enqueued_at('every', 'not a time')
+    next_time = timer('every').next_time
+    promote
+    assert_equal next_time, timer('every').next_time
+  end
+
+  test 'a last enqueue in the future does not move its timer' do
+    record_last_enqueue('every', -600)
+    next_time = timer('every').next_time
+    promote
+    assert_equal next_time, timer('every').next_time
   end
 
   test 'a last enqueue from an earlier life of the entry does not move its timer' do
