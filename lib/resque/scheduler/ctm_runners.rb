@@ -129,11 +129,15 @@ module Resque
       # Turns a follower into the leader. Its timers stay paused until they
       # match the persisted entries, so a schedule that was removed while it
       # followed cannot fire, and a timer that comes due in the meantime fires
-      # after the pause instead of being skipped as a follower's tick.
+      # after the pause instead of being skipped as a follower's tick. A change
+      # that arrives after the comparison is applied before the timers resume.
       #: () -> void
       def promote
         rufus_scheduler.pause
-        reconcile_schedule if dynamic
+        if dynamic
+          reconcile_schedule
+          apply_schedule_changes
+        end
         resume_interval_timers
         @am_master = true
       ensure

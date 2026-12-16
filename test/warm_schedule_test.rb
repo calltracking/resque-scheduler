@@ -110,6 +110,25 @@ context 'CTM scheduled-only handoff' do
     @scheduler.singleton_class.send(:remove_method, :reconcile_schedule)
   end
 
+  test 'a promotion applies a late change before the timers resume' do
+    removed_at_resume = nil
+    compare = @scheduler.method(:reconcile_schedule)
+    @scheduler.define_singleton_method(:reconcile_schedule) do
+      compare.call
+      Resque.remove_schedule('edited', false)
+    end
+    rufus = @scheduler.rufus_scheduler
+    rufus.define_singleton_method(:resume) do
+      removed_at_resume = !Resque::Scheduler.scheduled_jobs.key?('edited')
+      super()
+    end
+    promote
+    assert removed_at_resume
+  ensure
+    @scheduler.singleton_class.send(:remove_method, :reconcile_schedule)
+    rufus.singleton_class.send(:remove_method, :resume)
+  end
+
   test 'a new leader enqueues when a timer fires' do
     promote
     timer('cron').call
