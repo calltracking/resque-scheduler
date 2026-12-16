@@ -1,5 +1,7 @@
 # vim:fileencoding=utf-8
 
+require 'time'
+
 module Resque
   module Scheduler
     # The entry points this fork adds so the schedule and the delayed queue can
@@ -7,6 +9,11 @@ module Resque
     # that file stays as close to upstream as possible and rebasing onto a new
     # release stays cheap.
     module CtmRunners
+      # Where Resque.last_enqueued_at keeps the last enqueue of each entry.
+      LAST_ENQUEUED_AT = 'delayed:last_enqueued_at'.freeze
+      # Seconds a readiness record lives without a new pass of the loop.
+      READY_TTL = 3
+
       # Set by run_delayed_only. See #run_delayed_only for why the delayed
       # loop can drop the master lock.
       attr_writer :delayed_lockless
@@ -59,10 +66,16 @@ module Resque
         end
       end
 
-      # Runs only the schedule (never returns): loads the schedule, keeps it
-      # current when dynamic, and leaves the delayed queue to
+      # Runs only the schedule (never returns) and leaves the delayed queue to
       # #run_delayed_only. Holds the master lock, so exactly one of these
       # enqueues recurring jobs.
+      #
+      # Every process loads the schedule before it competes for the lock, and a
+      # follower keeps its timers running without enqueueing. A promotion then
+      # only compares the persisted entries with the loaded ones. Building every
+      # timer again takes long enough at a large schedule for cron entries to
+      # miss their occurrence and for every interval timer to start over.
+      #: () -> void
       def run_scheduled_only
         procline 'Starting Scheduler'
 
@@ -72,26 +85,18 @@ module Resque
         $stdout.sync = true
         $stderr.sync = true
 
-        was_master = nil
-
         begin
           @th = Thread.current
+          @am_master = false
+          load_schedule!
+          procline 'Child scheduler'
 
           loop do
             begin
-              # Check on changes to master/child
-              @am_master = master?
-              if am_master != was_master
-                procline am_master ? 'Master scheduler' : 'Child scheduler'
-
-                # Load schedule because changed
-                reload_schedule!
-              end
-
-              update_schedule if am_master && dynamic
-              was_master = am_master
+              poll_schedule
             rescue *INTERMITTENT_ERRORS => e
               log! e.message
+              @am_master = false
               release_master_lock
             end
             poll_sleep
@@ -101,7 +106,116 @@ module Resque
           log 'Exiting'
         end
       ensure
+        @am_master = false
         release_master_lock
+      end
+
+      # One pass of the #run_scheduled_only loop.
+      #: () -> void
+      def poll_schedule
+        leader = master?
+        if leader && !@am_master
+          promote
+          procline 'Master scheduler'
+        elsif !leader && @am_master
+          @am_master = false
+          procline 'Child scheduler'
+        end
+
+        apply_schedule_changes if leader && dynamic
+        publish_readiness
+      end
+
+      # Turns a follower into the leader. Its timers stay paused until they
+      # match the persisted entries, so a schedule that was removed while it
+      # followed cannot fire, and a timer that comes due in the meantime fires
+      # after the pause instead of being skipped as a follower's tick. A change
+      # that arrives after the comparison is applied before the timers resume.
+      #: () -> void
+      def promote
+        rufus_scheduler.pause
+        if dynamic
+          reconcile_schedule
+          apply_schedule_changes
+        end
+        resume_interval_timers
+        @am_master = true
+      ensure
+        rufus_scheduler.resume
+      end
+
+      # Applies the entries that Resque.set_schedule and Resque.remove_schedule
+      # announced. A notification that carries no change leaves the timer in
+      # place: #update_schedule would start an interval timer over, and at a
+      # promotion that undoes #resume_interval_timers.
+      #: () -> void
+      def apply_schedule_changes
+        while (name = Resque.redis.spop(:schedules_changed))
+          previous = Resque.fetch_schedule(name)
+          config = Resque.reload_schedule_entry!(name)
+          replace_timer(name, config) if previous != config
+        end
+      end
+
+      # Brings the timers in line with the persisted entries. A timer whose
+      # entry did not change stays in place and keeps its next time.
+      #: () -> void
+      def reconcile_schedule
+        previous = Resque.schedule
+        current = Resque.reload_schedule!
+        (previous.keys | current.keys).each do |name|
+          replace_timer(name, current[name]) if previous[name] != current[name]
+        end
+      end
+
+      #: (String name, Hash[String, untyped]? config) -> void
+      def replace_timer(name, config)
+        unschedule_job(name)
+        load_schedule_job(name, config) if config
+      end
+
+      # Interval timers run at a different phase in each process. A new leader
+      # continues each one from the last enqueue of the previous leader, so the
+      # spacing holds across the change.
+      #: () -> void
+      def resume_interval_timers
+        timers = scheduled_jobs.select { |_, job| job.is_a?(Rufus::Scheduler::EveryJob) }
+        return if timers.empty?
+
+        now = Time.now.to_f
+        recorded = Resque.redis.hmget(LAST_ENQUEUED_AT, *timers.keys)
+        timers.each_value.zip(recorded) do |job, last|
+          due = next_interval_time(last, job.frequency, now)
+          job.next_time += due - job.next_time.to_f if due
+        end
+      end
+
+      # Returns when an interval timer is due after the recorded last enqueue,
+      # or nil when the record cannot place it. An overdue timer is due now, so
+      # the next interval starts from the enqueue that follows. A record that
+      # is unreadable, or more than one interval away from that, is from an
+      # earlier life of the entry and is ignored. The record has whole-second
+      # precision.
+      #: (String? last, Numeric frequency, Float now) -> Float?
+      def next_interval_time(last, frequency, now)
+        return nil if last.nil? || last.empty?
+
+        due = Time.parse(last).to_f + frequency
+        (now - frequency..now + frequency).cover?(due) ? [due, now].max : nil
+      rescue ArgumentError
+        nil
+      end
+
+      # Tells a deploy that this process has loaded its schedule and is in the
+      # loop, so it can take over. The value names the systemd invocation, which
+      # tells a restarted service from the one it replaced.
+      #: () -> void
+      def publish_readiness
+        ttl = [READY_TTL, (poll_sleep_amount * 3).ceil].max
+        Resque.redis.setex(
+          "#{master_lock.key}:ready:#{master_lock.value}", ttl,
+          ENV.fetch('INVOCATION_ID', 'ready')
+        )
       end
 
       # Runs one batch unless this process has no business doing so: the delayed

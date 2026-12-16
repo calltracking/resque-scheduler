@@ -133,6 +133,7 @@ module Resque
 
       # Loads a job schedule into the Rufus::Scheduler and stores it
       # in @scheduled_jobs
+      #: (String name, Hash[String, untyped] config) -> void
       def load_schedule_job(name, config)
         # If `rails_env` or `env` is set in the config, load jobs only if they
         # are meant to be loaded in `Resque::Scheduler.env`.  If `rails_env` or
@@ -147,7 +148,7 @@ module Resque
           interval_types = %w(cron every)
           interval_types.each do |interval_type|
             next unless !config[interval_type].nil? && !config[interval_type].empty?
-            args = optionizate_interval_value(config[interval_type])
+            args = optionizate_interval_value(config[interval_type].dup)
             args = [args, nil, job: true] if args.is_a?(::String)
 
             interval_defined = schedule_job_safely(name, interval_type, args) do

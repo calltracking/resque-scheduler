@@ -19,8 +19,14 @@ module Resque
           raise NotImplementedError
         end
 
+        #: () -> String
         def value
-          @value ||= [hostname, process_id].join(':')
+          @value ||= identity_for(process_id)
+        end
+
+        #: (Integer pid) -> String
+        def identity_for(pid)
+          [hostname, pid].join(':')
         end
 
         # Returns true if you currently hold the lock.
