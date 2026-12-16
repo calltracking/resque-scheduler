@@ -147,6 +147,15 @@ context 'CTM scheduled-only handoff' do
     assert_in_delta Time.now.to_f, timer('every').next_time.to_f, 2
   end
 
+  test 'an entry created again under a removed name does not continue the old phase' do
+    record_last_enqueue('every', 4000)
+    Resque.remove_schedule('every', false)
+    Resque.schedule = { 'cron' => cron, 'every' => interval }
+    next_time = timer('every').next_time
+    promote
+    assert_equal next_time, timer('every').next_time
+  end
+
   test 'an unreadable last enqueue does not stop the promotion' do
     Resque.last_enqueued_at('every', 'not a time')
     next_time = timer('every').next_time

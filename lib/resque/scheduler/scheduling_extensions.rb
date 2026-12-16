@@ -118,9 +118,13 @@ module Resque
 
       # remove a given schedule by name
       # Preventing a reload is optional and available to batch operations
+      #: (String name, ?bool reload) -> void
       def remove_schedule(name, reload = true)
         non_persistent_schedules.delete(name)
         redis.hdel(:persistent_schedules, name)
+        # An entry created again under this name must not continue the phase
+        # of the removed one.
+        redis.hdel('delayed:last_enqueued_at', name)
         redis.sadd(:schedules_changed, [name])
 
         reload_schedule! if reload
